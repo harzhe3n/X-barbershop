@@ -1952,7 +1952,12 @@ async function saveSlotForm() {
             });
         });
 
-        await runStatements(statements);
+        const results = await runStatements(statements);
+        // A new client: the barber gets a Telegram message (online; not when they added it themselves).
+        if (!current && Number.isInteger(orderRef?.lastIDFrom) && typeof api.notifyNewClient === 'function') {
+            const orderId = Number(results?.[orderRef.lastIDFrom]?.lastID);
+            if (orderId) api.notifyNewClient(orderId).catch(error => console.warn('Telegram message not sent:', error));
+        }
         state.slotForm = null;
         if (walkInStatus) toast(t(walkInStatus === 'in-service' ? 'walkin.addedNow' : 'walkin.addedWaiting'));
         else toast(current ? t('toast.clientSaved') : t('toast.clientAddedAt', { time: I18N.formatTime(time) }));
@@ -4514,6 +4519,7 @@ async function openCategoriesModal() {
 
 async function renderBarbers() {
     const today = todayString();
+    const telegram = await loadTelegramStatus();
     const [barbers, stats, accounts] = await queryMany([
         { query: 'SELECT b.id, b.name, p.thumb_data FROM barbers b LEFT JOIN barber_photos p ON p.barber_id = b.id WHERE b.is_active = 1 ORDER BY b.id' },
         {
@@ -4573,6 +4579,7 @@ async function renderBarbers() {
                                     <span>${account ? `${escapeHtml(t('login.username'))}: <bdi dir="ltr">${escapeHtml(account.username)}</bdi>` : escapeHtml(t('accounts.noSignInText'))}</span>
                                 </div>
                                 <button type="button" class="btn ${account ? 'btn-ghost' : 'btn-outline'} btn-sm" data-action="barber-account" data-id="${barber.id}">${icon(account ? 'pencil' : 'plus')}<span>${escapeHtml(t(account ? 'accounts.change' : 'accounts.create'))}</span></button>
+                                ${renderBarberTelegram(barber, telegram)}
                             </div>
                             <div class="barber-card-actions">
                                 <button type="button" class="btn btn-ghost btn-sm" data-action="rename-barber" data-id="${barber.id}" data-name="${escapeHtml(barber.name)}">${icon('pencil')}<span>${escapeHtml(t('barbers.rename'))}</span></button>
@@ -5586,6 +5593,9 @@ async function loadTelegramStatus() {
     }
 }
 
+// The barbers shown in "Find chat IDs" → "Put in…".
+let telegramBarbers = [];
+
 function renderTelegramCard(info, barbers = []) {
     if (!state.serverMode) {
         return `
@@ -5595,17 +5605,7 @@ function renderTelegramCard(info, barbers = []) {
             </section>`;
     }
     if (!info) return '';
-    const chats = new Map((info.chats || []).map(row => [Number(row.barber_id), String(row.chat_id)]));
-    const rows = barbers.map(barber => `
-        <div class="barber-time tg-row">
-            <span class="avatar avatar-sm">${escapeHtml(initials(barber.name))}</span>
-            <strong>${escapeHtml(barber.name)}</strong>
-            <span class="tg-chat">
-                <input type="text" inputmode="numeric" dir="ltr" maxlength="21" placeholder="123456789" value="${escapeHtml(chats.get(Number(barber.id)) || '')}"
-                    data-tg-chat="${barber.id}" aria-label="${escapeHtml(t('tg.chatLabel', { name: barber.name }))}">
-                <button type="button" class="btn btn-ghost btn-sm" data-action="tg-test" data-barber="${barber.id}" ${info.configured ? '' : 'disabled'}>${escapeHtml(t('tg.test'))}</button>
-            </span>
-        </div>`).join('');
+    telegramBarbers = barbers.map(barber => ({ id: Number(barber.id), name: barber.name }));
     return `
         <section class="card card-wide tg-card">
             <div class="booking-head">
@@ -5623,11 +5623,6 @@ function renderTelegramCard(info, barbers = []) {
                     <input type="password" name="token" dir="ltr" autocomplete="off" spellcheck="false"
                         placeholder="${escapeHtml(info.configured ? t('tg.tokenSaved') : '123456789:AAH…')}">
                 </label>
-                <div class="field">
-                    <span>${escapeHtml(t('tg.chats'))}</span>
-                    ${rows ? `<div class="barber-times">${rows}</div>` : `<p class="field-hint">${escapeHtml(t('hours.noBarbers'))}</p>`}
-                    <small class="field-hint">${escapeHtml(t('tg.chatsHint'))}</small>
-                </div>
                 <div class="button-row">
                     <button type="submit" class="btn btn-primary">${icon('check')}<span>${escapeHtml(t('common.save'))}</span></button>
                     <button type="button" class="btn btn-outline" data-action="tg-find" ${info.configured ? '' : 'disabled'}>${icon('users')}<span>${escapeHtml(t('tg.find'))}</span></button>
@@ -5639,30 +5634,54 @@ function renderTelegramCard(info, barbers = []) {
 }
 
 async function saveTelegram(form) {
-    const chats = [...form.querySelectorAll('[data-tg-chat]')].map(input => ({
-        barber_id: Number(input.dataset.tgChat),
-        chat_id: latinDigits(input.value).replace(/[^\d-]/g, '')
-    }));
-    const bad = chats.find(chat => chat.chat_id && !/^-?\d{3,20}$/.test(chat.chat_id));
-    if (bad) {
-        toast(t('tg.badChat'), 'error');
-        form.querySelector(`[data-tg-chat="${bad.barber_id}"]`)?.focus();
+    const token = form.elements.token.value.trim();
+    if (!token) {
+        toast(t('tg.needToken'), 'error');
+        form.elements.token.focus();
         return;
     }
-    await api.telegram('save', { token: form.elements.token.value.trim(), chats });
+    await api.telegram('save', { token, chats: [] });
     toast(t('tg.saved'));
     await renderPage({ keepScroll: true });
 }
 
-// "Find chat IDs": everyone who wrote to the bot lately, with their chat id and "Put in …".
+// Barbers page: the barber's Telegram chat id, under their name.
+function renderBarberTelegram(barber, info) {
+    if (!info) return '';
+    const chat = (info.chats || []).find(row => Number(row.barber_id) === Number(barber.id))?.chat_id || '';
+    return `
+        <form class="barber-telegram" data-form="tg-chat" data-barber="${barber.id}" data-name="${escapeHtml(barber.name)}" autocomplete="off">
+            <label class="field"><span>${icon('send')}${escapeHtml(t('tg.chatIdLabel'))}</span>
+                <input type="text" name="chat" inputmode="numeric" dir="ltr" maxlength="21" placeholder="123456789" value="${escapeHtml(chat)}"
+                    aria-label="${escapeHtml(t('tg.chatLabel', { name: barber.name }))}">
+            </label>
+            <button type="submit" class="btn btn-outline btn-sm">${escapeHtml(t('common.save'))}</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="tg-test" data-barber="${barber.id}" ${info.configured ? '' : 'disabled'}>${escapeHtml(t('tg.test'))}</button>
+            ${info.configured ? '' : `<small class="field-hint">${escapeHtml(t('tg.needBot'))}</small>`}
+        </form>`;
+}
+
+function chatIdOf(value) {
+    return latinDigits(value).replace(/[^\d-]/g, '');
+}
+
+async function saveBarberChat(form) {
+    const chatId = chatIdOf(form.elements.chat.value);
+    if (chatId && !/^-?\d{3,20}$/.test(chatId)) {
+        toast(t('tg.badChat'), 'error');
+        form.elements.chat.focus();
+        return;
+    }
+    await api.telegram('save', { chats: [{ barber_id: Number(form.dataset.barber), chat_id: chatId }] });
+    toast(t(chatId ? 'tg.chatSaved' : 'tg.chatRemoved', { name: form.dataset.name }));
+    await renderPage({ keepScroll: true });
+}
+
+// "Find chat IDs": everyone who wrote to the bot lately; "Put in…" saves it for that barber.
 async function findTelegramChats(button) {
     const box = dom.page.querySelector('[data-tg-found]');
     const info = await api.telegram('found');
     const found = info.found || [];
-    const barbers = [...dom.page.querySelectorAll('[data-tg-chat]')].map(input => ({
-        id: input.dataset.tgChat,
-        name: input.closest('.tg-row')?.querySelector('strong')?.textContent || ''
-    }));
     if (!box) return;
     box.innerHTML = found.length ? `
         <p class="field-hint">${escapeHtml(t('tg.foundHint'))}</p>
@@ -5675,7 +5694,7 @@ async function findTelegramChats(button) {
                     </span>
                     <select data-tg-put="${escapeHtml(chat.chat_id)}" aria-label="${escapeHtml(t('tg.putIn'))}">
                         <option value="">${escapeHtml(t('tg.putIn'))}</option>
-                        ${barbers.map(barber => `<option value="${escapeHtml(barber.id)}">${escapeHtml(barber.name)}</option>`).join('')}
+                        ${telegramBarbers.map(barber => `<option value="${barber.id}">${escapeHtml(barber.name)}</option>`).join('')}
                     </select>
                 </li>`).join('')}
         </ul>` : `<p class="notice notice-slim">${escapeHtml(t('tg.noneFound'))}</p>`;
@@ -5683,8 +5702,8 @@ async function findTelegramChats(button) {
 }
 
 async function testTelegram(barberId) {
-    const input = dom.page.querySelector(`[data-tg-chat="${Number(barberId)}"]`);
-    const chatId = latinDigits(input?.value || '').replace(/[^\d-]/g, '');
+    const input = dom.page.querySelector(`[data-form="tg-chat"][data-barber="${Number(barberId)}"] [name="chat"]`);
+    const chatId = chatIdOf(input?.value || '');
     if (!/^-?\d{3,20}$/.test(chatId)) {
         toast(t('tg.badChat'), 'error');
         input?.focus();
@@ -5705,16 +5724,20 @@ async function removeTelegram() {
     await renderPage({ keepScroll: true });
 }
 
-// "Put in …" next to a chat found: fills that barber's box.
+// "Put in …" next to a chat found: saved as that barber's chat id.
 document.addEventListener('change', event => {
     const select = event.target.closest?.('[data-tg-put]');
     if (!select || !select.value) return;
-    const input = dom.page.querySelector(`[data-tg-chat="${select.value}"]`);
-    if (input) {
-        input.value = select.dataset.tgPut;
-        input.focus();
-    }
-    select.value = '';
+    const barber = telegramBarbers.find(item => item.id === Number(select.value));
+    const chatId = select.dataset.tgPut;
+    select.disabled = true;
+    api.telegram('save', { chats: [{ barber_id: Number(select.value), chat_id: chatId }] })
+        .then(() => toast(t('tg.chatSaved', { name: barber?.name || '' })))
+        .catch(handleError)
+        .finally(() => {
+            select.disabled = false;
+            select.value = '';
+        });
 });
 
 /* ------------------------------------------------------------------ */
@@ -6340,10 +6363,10 @@ document.addEventListener('submit', event => {
         saveShop(form).catch(handleError);
     } else if (form.dataset.form === 'history-password') {
         saveHistoryPassword(form).catch(handleError);
-    } else if (['hours', 'site', 'admin-password', 'whatsapp', 'wa-test', 'commission', 'block-phone', 'telegram'].includes(form.dataset.form)) {
+    } else if (['hours', 'site', 'admin-password', 'whatsapp', 'wa-test', 'commission', 'block-phone', 'telegram', 'tg-chat'].includes(form.dataset.form)) {
         const button = form.querySelector('button[type="submit"]');
         if (button) button.disabled = true;
-        const save = { hours: saveHours, site: saveSiteSettings, 'admin-password': saveAdminPassword, whatsapp: saveWhatsappSettings, 'wa-test': sendWhatsappTest, commission: saveCommission, 'block-phone': blockPhone, telegram: saveTelegram }[form.dataset.form];
+        const save = { hours: saveHours, site: saveSiteSettings, 'admin-password': saveAdminPassword, whatsapp: saveWhatsappSettings, 'wa-test': sendWhatsappTest, commission: saveCommission, 'block-phone': blockPhone, telegram: saveTelegram, 'tg-chat': saveBarberChat }[form.dataset.form];
         save(form)
             .catch(handleError)
             .finally(() => {

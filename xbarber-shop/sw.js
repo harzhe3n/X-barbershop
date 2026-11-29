@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'xbarber-app-shell-v34';
+const CACHE_NAME = 'xbarber-app-shell-v35';
 const APP_ENTRY = '/src/index.html';
 const NETWORK_TIMEOUT_MS = 3500;
 const CORE_FILES = [

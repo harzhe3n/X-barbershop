@@ -77,7 +77,9 @@
             'form.confirm': 'Confirm booking',
             'form.sending': 'Booking…',
             'err.name': 'Please type your name.',
-            'err.phone': 'Please type a valid phone number.',
+            'err.phone': 'Type an Iraqi mobile number, for example 0750 123 4567.',
+            'err.cooldown': 'This phone already booked with {phone}. A different number can be used in {hours} hours.',
+            'form.savedPhone': 'Saved from your last booking on this phone.',
             'err.taken': 'Sorry, someone just booked that time. Please pick another one.',
             'err.limit': 'This phone number already has a booking. One booking at a time: cancel it on the phone you booked with, or call the shop.',
             'err.blocked': 'Online booking is not available for this number. Please call the shop.',
@@ -173,7 +175,9 @@
             'form.confirm': 'تأكيد الحجز',
             'form.sending': 'جارٍ الحجز…',
             'err.name': 'يرجى كتابة اسمك.',
-            'err.phone': 'يرجى كتابة رقم هاتف صحيح.',
+            'err.phone': 'اكتب رقم موبايل عراقي، مثلاً 0750 123 4567.',
+            'err.cooldown': 'هذا الهاتف حجز مسبقًا بالرقم {phone}. يمكن استخدام رقم آخر بعد {hours} ساعة.',
+            'form.savedPhone': 'محفوظ من آخر حجز على هذا الهاتف.',
             'err.taken': 'عذرًا، حجز شخص آخر هذا الوقت للتو. يرجى اختيار وقت آخر.',
             'err.limit': 'لهذا الرقم حجز مسبقًا. حجز واحد فقط في كل مرة: ألغِه من الهاتف الذي حجزت منه، أو اتصل بالمحل.',
             'err.blocked': 'الحجز عبر الموقع غير متاح لهذا الرقم. يرجى الاتصال بالمحل.',
@@ -269,7 +273,9 @@
             'form.confirm': 'دڵنیاکردنەوەی نۆرە',
             'form.sending': 'نۆرە دەگیرێت…',
             'err.name': 'تکایە ناوت بنووسە.',
-            'err.phone': 'تکایە ژمارەیەکی دروست بنووسە.',
+            'err.phone': 'ژمارەی مۆبایلی عێراقی بنووسە، بۆ نموونە 0750 123 4567.',
+            'err.cooldown': 'ئەم مۆبایلە پێشتر بە ژمارەی {phone} نۆرەی گرتووە. دوای {hours} کاتژمێر دەتوانرێت ژمارەیەکی تر بەکاربهێنرێت.',
+            'form.savedPhone': 'لە دوایین نۆرەی ئەم مۆبایلەوە پاشەکەوت کراوە.',
             'err.taken': 'ببورە، کەسێکی تر ئێستا ئەم کاتەی گرت. تکایە کاتێکی تر هەڵبژێرە.',
             'err.limit': 'ئەم ژمارەیە پێشتر نۆرەی هەیە. هەر جارەی یەک نۆرە: لەو مۆبایلەی نۆرەکەت پێ گرتووە هەڵیبوەشێنەرەوە، یان پەیوەندی بە دوکانەوە بکە.',
             'err.blocked': 'نۆرەگرتنی ئۆنلاین بۆ ئەم ژمارەیە بەردەست نییە. تکایە پەیوەندی بە دوکانەوە بکە.',
@@ -484,6 +490,7 @@
             const failure = new Error(data.error || 'network');
             failure.code = data.error || 'network';
             failure.status = response.status;
+            failure.data = data;
             throw failure;
         }
         return data;
@@ -821,6 +828,15 @@
      */
     const MINE_KEY = 'xbarber-my-bookings';
 
+    // The name and number this phone booked with before; they fill the form.
+    async function loadMe() {
+        try {
+            state.me = await request('/api/public/me');
+        } catch (error) {
+            state.me = null;
+        }
+    }
+
     function storedBookings() {
         try {
             const list = JSON.parse(localStorage.getItem(MINE_KEY) || '[]');
@@ -985,6 +1001,8 @@
         Object.assign(state, {
             barber, days: [], dayIndex: 0, time: null, step: 'time', notice: '', errors: {}, booked: null, sending: false, loadingDays: true
         });
+        if (!state.name && state.me?.name) state.name = state.me.name;
+        if (!state.phone && state.me?.phone) state.phone = state.me.phone;
         state.lastFocus = document.activeElement;
         sheetRoot.hidden = false;
         document.body.classList.add('sheet-open');
@@ -1151,6 +1169,7 @@
                     <input type="tel" name="phone" maxlength="30" autocomplete="tel" inputmode="tel" dir="ltr" placeholder="${esc(t('form.phonePh'))}" value="${esc(state.phone)}" ${state.errors.phone ? 'aria-invalid="true" aria-describedby="err-phone"' : ''}>
                     ${error('phone')}
                 </label>
+                ${state.me?.phone && state.phone === state.me.phone ? `<p class="privacy">${esc(t('form.savedPhone'))}</p>` : ''}
                 <p class="privacy">${esc(t('form.note'))}</p>
                 <button type="submit" hidden></button>
             </form>`;
@@ -1217,11 +1236,22 @@
         if (input) setTimeout(() => input.focus(), 60);
     }
 
+    // An Iraqi mobile number (0750…, 077…, 078…, 079…, or with +964), also typed with Kurdish digits.
+    function isIraqiMobile(value) {
+        let digits = String(value || '')
+            .replace(/[\u0660-\u0669]/g, digit => String(digit.charCodeAt(0) - 0x0660))
+            .replace(/[\u06F0-\u06F9]/g, digit => String(digit.charCodeAt(0) - 0x06F0))
+            .replace(/\D+/g, '');
+        if (digits.startsWith('00964')) digits = digits.slice(5);
+        else if (digits.startsWith('964')) digits = digits.slice(3);
+        if (digits.startsWith('0')) digits = digits.slice(1);
+        return /^7[5789]\d{8}$/.test(digits);
+    }
+
     function validate() {
         const errors = {};
         if (state.name.trim().length < 2) errors.name = t('err.name');
-        const digits = state.phone.replace(/\D+/g, '');
-        if (digits.length < 7 || digits.length > 15) errors.phone = t('err.phone');
+        if (!isIraqiMobile(state.phone)) errors.phone = t('err.phone');
         state.errors = errors;
         return !Object.keys(errors).length;
     }
@@ -1248,6 +1278,7 @@
             // Kept on this phone, so the booking can be cancelled from the top of the page.
             if (result.booking?.token) storeBookings([...storedBookings(), { id: result.booking.id, token: result.booking.token }]);
             loadMine();
+            loadMe();
         } catch (error) {
             const code = error.code;
             if (code === 'taken') {
@@ -1260,6 +1291,8 @@
                 state.notice = t('err.taken');
             } else if (code === 'name' || code === 'phone') {
                 state.errors = { [code]: t(`err.${code}`) };
+            } else if (code === 'cooldown') {
+                state.notice = t('err.cooldown', { phone: error.data?.phone || '', hours: error.data?.hours || 24 });
             } else if (['limit', 'busy', 'closed', 'blocked'].includes(code)) {
                 state.notice = t(`err.${code}`);
             } else {
@@ -1400,6 +1433,7 @@
     startLoader();
     applyLanguage();
     loadInfo().then(loadMine);
+    loadMe();
     startReveal();
     startCursor();
     startParallax();

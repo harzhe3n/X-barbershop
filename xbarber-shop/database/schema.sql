@@ -263,6 +263,21 @@ CREATE TABLE IF NOT EXISTS booking_blocks (
     UNIQUE (kind, value)
 );
 
+-- Each phone (browser) that booked on the website: the number it booked with and when. A
+-- different number from the same phone has to wait 24 hours after its last booking.
+CREATE TABLE IF NOT EXISTS booking_devices (
+    device TEXT PRIMARY KEY,
+    phone TEXT NOT NULL,
+    name TEXT,
+    booked_at INTEGER NOT NULL
+);
+
+-- Clients a barber was already told about on Telegram (each once).
+CREATE TABLE IF NOT EXISTS telegram_notified (
+    order_id INTEGER PRIMARY KEY,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Telegram messages to barbers about their website bookings: the bot's token (owner only)
 -- and each barber's chat id.
 CREATE TABLE IF NOT EXISTS telegram_bot (

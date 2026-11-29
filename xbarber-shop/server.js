@@ -90,9 +90,10 @@ function serialize(task) {
   return next;
 }
 
-function httpError(statusCode, message) {
+function httpError(statusCode, message, data = null) {
   const error = new Error(message);
   error.statusCode = statusCode;
+  if (data) error.data = data;
   return error;
 }
 
@@ -887,6 +888,7 @@ async function handleApi(req, res, pathname) {
     requireAdmin(session);
     return handleTelegram(req, res, pathname);
   }
+  if (pathname === '/api/notify-new-client') return handleNotifyNewClient(req, res, session);
 
   throw httpError(404, 'API route not found.');
 }
@@ -1180,6 +1182,37 @@ function phoneDigits(value) {
   return latinDigits(value).replace(/\D+/g, '');
 }
 
+/*
+ * An Iraqi mobile number, as 964 and 10 digits (9647501234567), or null. Accepted as 0750 123 4567,
+ * 750 123 4567, +964 750 123 4567 or 00964…, also with Kurdish or Arabic digits. Mobile numbers
+ * start with 75 (Korek), 77 (Asiacell), 78 or 79 (Zain).
+ */
+function iraqiMobile(value) {
+  let digits = latinDigits(value).replace(/\D+/g, '');
+  if (digits.startsWith('00964')) digits = digits.slice(5);
+  else if (digits.startsWith('964')) digits = digits.slice(3);
+  if (digits.startsWith('0')) digits = digits.slice(1);
+  return /^7[5789]\d{8}$/.test(digits) ? `964${digits}` : null;
+}
+
+// 9647501234567 as people write it: 0750 123 4567.
+function localPhone(mobile) {
+  return `0${mobile.slice(3, 6)} ${mobile.slice(6, 9)} ${mobile.slice(9)}`;
+}
+
+// The phone (browser) that books: a random id kept in a cookie for a year.
+const DEVICE_COOKIE = 'xbarber_device';
+const NUMBER_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+function bookingDevice(req) {
+  const id = parseCookies(req.headers.cookie)[DEVICE_COOKIE];
+  return /^[a-f0-9]{32}$/.test(String(id || '')) ? id : null;
+}
+
+function deviceCookie(req, id) {
+  return `${DEVICE_COOKIE}=${id}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${365 * 24 * 60 * 60}${secureRequest(req) ? '; Secure' : ''}`;
+}
+
 // One phone however it is typed (0750…, +964 750…, ٠٧٥٠…): with the country code when it can tell.
 function samePhone(value) {
   return whatsappDigits(value) || phoneDigits(value);
@@ -1194,12 +1227,17 @@ async function handlePublicBook(req, res) {
   const date = String(body.date || '');
   const time = String(body.time || '').slice(0, 5);
   const name = cleanName(body.name).slice(0, 60);
-  const phone = latinDigits(body.phone).replace(/[^\d+\s-]/g, '').trim().slice(0, 30);
+  // Only Iraqi mobile numbers, saved the same way every time (0750 123 4567).
+  const mobile = iraqiMobile(body.phone);
   if (!Number.isInteger(barberId) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) throw httpError(400, 'slot');
   if (name.length < 2) throw httpError(400, 'name');
-  const digits = phoneDigits(phone);
-  if (digits.length < 7 || digits.length > 15) throw httpError(400, 'phone');
+  if (!mobile) throw httpError(400, 'phone');
+  const phone = localPhone(mobile);
   const address = clientAddress(req);
+  // This phone's first booking signs it to that number. Another number from the same phone has
+  // to wait 24 hours after its last booking.
+  const knownDevice = bookingDevice(req);
+  const device = knownDevice || crypto.randomBytes(16).toString('hex');
   // The secret that lets this phone cancel the booking later; only its hash is kept.
   const token = crypto.randomBytes(24).toString('hex');
 
@@ -1207,6 +1245,11 @@ async function handlePublicBook(req, res) {
     const connection = await openDatabase();
     await dbRun(connection, 'BEGIN IMMEDIATE');
     try {
+      const used = await dbGet(connection, 'SELECT phone, booked_at FROM booking_devices WHERE device = ?', [device]);
+      if (used && used.phone !== mobile && Date.now() - Number(used.booked_at) < NUMBER_COOLDOWN_MS) {
+        const hours = Math.max(1, Math.ceil((NUMBER_COOLDOWN_MS - (Date.now() - Number(used.booked_at))) / 3600000));
+        throw httpError(429, 'cooldown', { hours, phone: localPhone(used.phone) });
+      }
       const blocked = await dbAll(connection, 'SELECT kind, value FROM booking_blocks');
       const caller = samePhone(phone);
       if (blocked.some(row => (row.kind === 'ip' && row.value === address) || (row.kind === 'phone' && row.value === caller))) {
@@ -1221,14 +1264,14 @@ async function handlePublicBook(req, res) {
       const day = barberDays(snapshot, barberId)[index];
       if (!day || !day.free.includes(time)) throw httpError(409, 'taken');
 
-      // At most two upcoming online bookings for one phone number.
+      // One upcoming online booking for one phone number.
       const upcoming = await dbAll(connection,
         `SELECT ob.phone FROM online_bookings ob JOIN orders o ON o.id = ob.order_id
          WHERE o.status = 'waiting' AND o.date >= ?`, [snapshot.now.date]);
       if (upcoming.filter(row => samePhone(row.phone) === samePhone(phone)).length >= BOOKINGS_PER_PHONE) throw httpError(429, 'limit');
 
       const customers = await dbAll(connection, 'SELECT id, name, phone FROM customers WHERE is_active = 1 AND phone IS NOT NULL');
-      const known = customers.find(customer => phoneDigits(customer.phone) === digits);
+      const known = customers.find(customer => samePhone(customer.phone) === mobile);
       let customerId;
       if (known) {
         customerId = Number(known.id);
@@ -1250,6 +1293,11 @@ async function handlePublicBook(req, res) {
       await dbRun(connection,
         'INSERT INTO booking_access (booking_id, order_id, ip, token_hash) VALUES (?, ?, ?, ?)',
         [bookingId, order.lastID, address, sha256Hex(token)]);
+      await dbRun(connection,
+        `INSERT INTO booking_devices (device, phone, name, booked_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(device) DO UPDATE SET phone = excluded.phone, name = excluded.name, booked_at = excluded.booked_at`,
+        [device, mobile, name, Date.now()]);
+      await dbRun(connection, 'INSERT OR IGNORE INTO telegram_notified (order_id) VALUES (?)', [order.lastID]);
       await dbRun(connection, 'COMMIT');
       return { id: bookingId, token, barber: barber.name, barberId, date, time };
     } catch (error) {
@@ -1263,7 +1311,7 @@ async function handlePublicBook(req, res) {
   });
   notifyBarber(booking.barberId, 'new', { name, date: booking.date, time: booking.time });
   delete booking.barberId;
-  sendJson(res, 200, { ok: true, booking });
+  sendJson(res, 200, { ok: true, booking }, knownDevice ? {} : { 'Set-Cookie': deviceCookie(req, device) });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1316,8 +1364,14 @@ async function bookingMessage(connection, kind, booking) {
     : booking.date === Slots.addDays(now.date, 1) ? 'سبەینێ'
       : `${KURDISH_WEEKDAYS[Slots.weekday(booking.date)]} ${day}/${month}`;
   const night = Slots.dayMinutes(hours, booking.time) >= 24 * 60 ? ' (دوای نیوەشەو)' : '';
+  const titles = {
+    new: '📅 نۆرەی نوێ لە ماڵپەڕەوە',
+    added: '📅 کڕیاری نوێ لە کاشێرەوە',
+    'walk-in': '🚶 کڕیاری لەناکاو',
+    cancelled: '❌ نۆرەیەک هەڵوەشێنرایەوە'
+  };
   return [
-    kind === 'new' ? '📅 نۆرەی نوێ لە ماڵپەڕەوە' : '❌ نۆرەیەک هەڵوەشێنرایەوە',
+    titles[kind] || titles.new,
     `کڕیار: ${cleanName(booking.name) || '-'}`,
     `ڕۆژ: ${dayText}`,
     `کات: ${kurdishTime(booking.time)}${night}`
@@ -1345,6 +1399,36 @@ function notifyBarber(barberId, kind, booking) {
       }
     }
   }).catch(error => console.error('Telegram:', error.message));
+}
+
+/*
+ * The cashier app tells the server it just added a client (POST { order_id }); the barber gets a
+ * Telegram message, once, unless the barber added the client themselves. Only clients added in
+ * the last 10 minutes.
+ */
+async function handleNotifyNewClient(req, res, session) {
+  const body = await readJson(req, 4096);
+  const orderId = Number(body.order_id);
+  if (!Number.isInteger(orderId)) throw httpError(400, 'Client not found.');
+  const order = await serialize(async () => {
+    const connection = await openDatabase();
+    const row = await dbGet(connection,
+      `SELECT o.id, o.barber_id, o.date, o.time, c.name,
+              EXISTS (SELECT 1 FROM walk_ins w WHERE w.order_id = o.id) AS walk_in
+       FROM orders o LEFT JOIN customers c ON c.id = o.customer_id
+       WHERE o.id = ? AND o.status IN ('waiting', 'in-service')
+         AND o.created_at >= datetime('now', '-10 minutes')`, [orderId]);
+    if (!row || !row.barber_id) return null;
+    if (session.session.role === 'barber' && Number(session.session.barberId) === Number(row.barber_id)) return null;
+    const fresh = await dbRun(connection, 'INSERT OR IGNORE INTO telegram_notified (order_id) VALUES (?)', [orderId]);
+    return fresh.changes ? row : null;
+  });
+  if (order) {
+    notifyBarber(order.barber_id, Number(order.walk_in) ? 'walk-in' : 'added', {
+      name: order.name || '', date: order.date, time: String(order.time || '').slice(0, 5)
+    });
+  }
+  sendJson(res, 200, { ok: true, notified: Boolean(order) });
 }
 
 /*
@@ -1507,6 +1591,20 @@ async function findOwnBooking(connection, id, token) {
   return row;
 }
 
+// GET /api/public/me: the name and number this phone booked with before (to fill the form).
+async function handlePublicMe(req, res) {
+  const device = bookingDevice(req);
+  const row = device
+    ? await serialize(async () => dbGet(await openDatabase(), 'SELECT phone, name, booked_at FROM booking_devices WHERE device = ?', [device]))
+    : null;
+  sendJson(res, 200, row ? {
+    name: row.name || '',
+    phone: localPhone(row.phone),
+    // Until then, this phone cannot book with another number.
+    locked_until: Number(row.booked_at) + NUMBER_COOLDOWN_MS > Date.now() ? Number(row.booked_at) + NUMBER_COOLDOWN_MS : null
+  } : {});
+}
+
 async function handlePublicMine(req, res) {
   if (!sameOrigin(req)) throw httpError(403, 'Request blocked.');
   const body = await readJson(req, 8192);
@@ -1560,6 +1658,7 @@ async function handlePublicApi(req, res, url) {
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') throw httpError(405, 'Method not allowed.');
   if (pathname === '/api/public/info') return handlePublicInfo(req, res);
+  if (pathname === '/api/public/me') return handlePublicMe(req, res);
   if (pathname === '/api/public/availability') return handlePublicAvailability(req, res, url);
   if (pathname.startsWith('/api/public/photo/')) return handlePublicPhoto(req, res, pathname);
   throw httpError(404, 'API route not found.');
@@ -1897,7 +1996,7 @@ const server = http.createServer(async (req, res) => {
     if (statusCode >= 500) console.error(`[${new Date().toISOString()}] ${req.method} ${pathname}:`, error);
     if (!res.headersSent) {
       if (pathname.startsWith('/api/')) {
-        sendJson(res, statusCode, { error: statusCode >= 500 ? 'The server could not complete that request.' : error.message });
+        sendJson(res, statusCode, { error: statusCode >= 500 ? 'The server could not complete that request.' : error.message, ...(statusCode < 500 && error.data ? error.data : {}) });
       } else {
         res.writeHead(statusCode, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end(statusCode >= 500 ? 'Server error' : error.message);

@@ -3489,6 +3489,32 @@ body[data-signed-in] #offline-status[data-state="error"] {
     flex-shrink: 0;
 }
 
+/* Barbers page: the barber's Telegram chat id, under the sign-in. */
+.barber-telegram {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px;
+    width: 100%;
+    padding-top: 8px;
+    border-top: 1px dashed var(--line-2);
+}
+
+.barber-telegram .field {
+    flex: 1 1 160px;
+    margin: 0;
+}
+
+.barber-telegram .field > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.barber-telegram .field-hint {
+    flex-basis: 100%;
+}
+
 /* Settings → Telegram: each barber's chat id with a Test button. */
 .tg-chat {
     display: flex;
